@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:get/get.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:better_player_plus/better_player_plus.dart';
+import 'package:universa/app/data/models/subject_model.dart';
 import 'package:universa/app/theme/app_theme.dart';
 import '../controllers/lesson_details_controller.dart';
 
@@ -148,45 +149,28 @@ class LessonDetailsView extends GetView<LessonDetailsController> {
                     }
 
                     if (controller.hasVideoError.value) {
-                      return Center(
-                        child: Padding(
-                          padding: const EdgeInsets.symmetric(horizontal: 16),
-                          child: Column(
-                            mainAxisAlignment: MainAxisAlignment.center,
-                            children: [
-                              const Icon(
-                                Icons.error_outline,
-                                color: AppColors.danger,
-                                size: 40,
-                              ),
-                              const SizedBox(height: 8),
-                              Text(
-                                controller.videoErrorMessage.value,
-                                textAlign: TextAlign.center,
-                                style: GoogleFonts.cairo(
-                                  color: AppColors.textSecondary,
-                                  fontSize: 13,
-                                ),
-                              ),
-                              const SizedBox(height: 8),
-                              TextButton.icon(
-                                onPressed: () => controller.retryVideo(),
-                                icon: const Icon(
-                                  Icons.refresh,
-                                  color: AppColors.primaryLight,
-                                  size: 18,
-                                ),
-                                label: Text(
-                                  'إعادة المحاولة',
-                                  style: GoogleFonts.cairo(
-                                    color: AppColors.primaryLight,
-                                    fontSize: 13,
-                                  ),
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
+                      return _buildVideoStateMessage(
+                        icon: Icons.error_outline,
+                        iconColor: AppColors.danger,
+                        message: controller.videoErrorMessage.value,
+                      );
+                    }
+
+                    if (controller.viewingWindowState.value ==
+                        ViewingWindowState.expired) {
+                      return _buildVideoStateMessage(
+                        icon: Icons.timer_off_outlined,
+                        iconColor: AppColors.secondary,
+                        message:
+                            'انتهت فترة المشاهدة أونلاين لهذه المحاضرة. يمكنك تحميلها ومشاهدتها بدون إنترنت.',
+                      );
+                    }
+
+                    if (controller.viewingWindowError.value.isNotEmpty) {
+                      return _buildVideoStateMessage(
+                        icon: Icons.error_outline,
+                        iconColor: AppColors.danger,
+                        message: controller.viewingWindowError.value,
                       );
                     }
 
@@ -251,6 +235,54 @@ class LessonDetailsView extends GetView<LessonDetailsController> {
                       ],
                     ),
                     const SizedBox(height: 20),
+
+                    // Viewing-window countdown
+                    // (active online window only — never offline/unrestricted)
+                    Obx(() {
+                      final isActiveOnlineWindow =
+                          controller.viewingWindowState.value ==
+                              ViewingWindowState.active &&
+                          !controller.isOfflinePlayback.value;
+                      if (!isActiveOnlineWindow) {
+                        return const SizedBox.shrink();
+                      }
+                      return Container(
+                        width: double.infinity,
+                        margin: const EdgeInsets.only(bottom: 20),
+                        padding: const EdgeInsets.all(16),
+                        decoration: BoxDecoration(
+                          color: AppColors.surface,
+                          borderRadius: BorderRadius.circular(16),
+                          border: Border.all(color: AppColors.border),
+                        ),
+                        child: Row(
+                          children: [
+                            const Icon(
+                              Icons.timer_outlined,
+                              color: AppColors.primaryLight,
+                            ),
+                            const SizedBox(width: 12),
+                            Text(
+                              'الوقت المتبقي للمشاهدة',
+                              style: GoogleFonts.cairo(
+                                fontSize: 15,
+                                fontWeight: FontWeight.bold,
+                                color: AppColors.textPrimary,
+                              ),
+                            ),
+                            const Spacer(),
+                            Text(
+                              _formatHms(controller.remainingSeconds.value),
+                              style: GoogleFonts.cairo(
+                                fontSize: 16,
+                                fontWeight: FontWeight.bold,
+                                color: AppColors.primaryLight,
+                              ),
+                            ),
+                          ],
+                        ),
+                      );
+                    }),
 
                     // Actions Section (Complete & Navigation)
                     Column(
@@ -594,5 +626,57 @@ class LessonDetailsView extends GetView<LessonDetailsController> {
         );
       }),
     );
+  }
+
+  Widget _buildVideoStateMessage({
+    required IconData icon,
+    required Color iconColor,
+    required String message,
+  }) {
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 16),
+        child: Column(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            Icon(icon, color: iconColor, size: 40),
+            const SizedBox(height: 8),
+            Text(
+              message,
+              textAlign: TextAlign.center,
+              style: GoogleFonts.cairo(
+                color: AppColors.textSecondary,
+                fontSize: 13,
+              ),
+            ),
+            const SizedBox(height: 8),
+            TextButton.icon(
+              onPressed: () => controller.retryVideo(),
+              icon: const Icon(
+                Icons.refresh,
+                color: AppColors.primaryLight,
+                size: 18,
+              ),
+              label: Text(
+                'إعادة المحاولة',
+                style: GoogleFonts.cairo(
+                  color: AppColors.primaryLight,
+                  fontSize: 13,
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  String _formatHms(int totalSeconds) {
+    final value = totalSeconds < 0 ? 0 : totalSeconds;
+    final hours = value ~/ 3600;
+    final minutes = (value % 3600) ~/ 60;
+    final seconds = value % 60;
+    String two(int v) => v.toString().padLeft(2, '0');
+    return '${two(hours)}:${two(minutes)}:${two(seconds)}';
   }
 }

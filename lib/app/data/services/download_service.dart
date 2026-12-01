@@ -23,9 +23,12 @@ class DownloadService extends GetxService {
       _progressStreamController.stream;
 
   Future<String?> downloadLesson(Lesson lesson) async {
-    final url = lesson.directHlsUrl ?? lesson.videoUrl;
-    if (url == null) {
-      LoggerService().error('لا يوجد رابط فيديو متاح للتحميل', title: 'خطأ');
+    // Under the separate-download API contract, only the authorized
+    // download_url may be used for downloading. Never fall back to the
+    // online streaming URLs here.
+    final url = lesson.downloadUrl;
+    if (url == null || url.isEmpty) {
+      LoggerService().error('لا يوجد رابط تحميل متاح لهذا الدرس', title: 'خطأ');
       return null;
     }
 
@@ -47,6 +50,16 @@ class DownloadService extends GetxService {
         taskId,
         1,
         existingDownload['download_progress'] ?? 0,
+      );
+
+      // Persist the freshly authorized download URL so an expired signed URL is
+      // not reused indefinitely on the next resume.
+      final db = await _db.database;
+      await db.update(
+        'downloaded_lessons',
+        {'direct_hls_url': url},
+        where: 'download_id = ?',
+        whereArgs: [taskId],
       );
 
       // Emit update

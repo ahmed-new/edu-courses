@@ -2,6 +2,7 @@ import 'package:get/get.dart';
 import '../../../data/local/offline_database.dart';
 import '../../../data/models/subject_model.dart';
 import '../../../data/services/auth_service.dart';
+import '../../../data/services/content_service.dart';
 import '../../../data/services/download_service.dart';
 import '../../../data/services/logger_service.dart';
 import '../../../routes/app_pages.dart';
@@ -10,6 +11,7 @@ class DownloadedVideosController extends GetxController {
   final OfflineDatabase _db = OfflineDatabase.instance;
   final DownloadService _downloadService = Get.find<DownloadService>();
   final AuthService _authService = Get.find<AuthService>();
+  final ContentService _contentService = Get.find<ContentService>();
 
   final downloads = <Map<String, dynamic>>[].obs;
   final isLoading = true.obs;
@@ -54,22 +56,32 @@ class DownloadedVideosController extends GetxController {
     await _downloadService.pauseDownload(lessonId);
   }
 
-  Future<void> resumeDownload(int lessonId, String title, String videoUrl) async {
-    // We need Lesson object to resume. 
-    // Ideally we should store enough info in DB to reconstruct Lesson object or pass it.
-    // The DB stores 'direct_hls_url' which is what downloadLesson needs.
-    // Let's create a minimal Lesson object.
-    
+  Future<void> resumeDownload(int lessonId, String title) async {
+    // Obtain a fresh authorized download URL instead of reusing a possibly
+    // expired signed URL stored locally. Resuming must never start the online
+    // viewing window.
+    String? downloadUrl;
+    try {
+      final fresh = await _contentService.getLessonDetails(lessonId);
+      downloadUrl = fresh?.downloadUrl;
+    } catch (_) {
+      downloadUrl = null;
+    }
+
+    if (downloadUrl == null || downloadUrl.isEmpty) {
+      LoggerService().error('لا يوجد رابط تحميل متاح لهذا الدرس', title: 'خطأ');
+      return;
+    }
+
     final lesson = Lesson(
       id: lessonId,
       title: title,
       orderIndex: 0,
       isFreePreview: false,
       isCompleted: false,
-      directHlsUrl: videoUrl,
-      videoUrl: videoUrl,
+      downloadUrl: downloadUrl,
     );
-    
+
     await _downloadService.downloadLesson(lesson);
   }
 

@@ -1,5 +1,6 @@
 import 'package:get/get.dart';
 import 'package:flutter/material.dart';
+import 'package:google_fonts/google_fonts.dart';
 import 'package:better_player_plus/better_player_plus.dart';
 import 'dart:async';
 import 'dart:io';
@@ -12,7 +13,7 @@ import 'package:universa/app/theme/app_theme.dart';
 import '../../subject_details/controllers/subject_details_controller.dart';
 import '../views/widgets/video_watermark_overlay.dart';
 
-class LessonDetailsController extends GetxController {
+class LessonDetailsController extends GetxController with WidgetsBindingObserver {
   final ContentService _contentService = Get.find<ContentService>();
   final DownloadService _downloadService = Get.find<DownloadService>();
   HttpServer? _localHlsServer;
@@ -40,9 +41,26 @@ class LessonDetailsController extends GetxController {
   final isDownloaded = false.obs;
   String? currentTaskId;
 
+  // ---------------------------------------------------------------------------
+  // Viewing-window state
+  // ---------------------------------------------------------------------------
+  final viewingWindowState = ViewingWindowState.unknown.obs;
+  final viewingWindowError = ''.obs;
+  final remainingSeconds = 0.obs;
+  final isOfflinePlayback = false.obs;
+
+  Timer? _countdownTimer;
+  Stopwatch? _countdownStopwatch;
+  int _countdownSeedSeconds = 0;
+  bool _viewingDialogOpen = false;
+  bool _isStartingViewingWindow = false;
+  bool _suppressNextRemainingDialog = false;
+
   @override
   void onInit() {
     super.onInit();
+    WidgetsBinding.instance.addObserver(this);
+
     final args = Get.arguments;
     if (args is int) {
       lessonId.value = args;
@@ -107,6 +125,10 @@ class LessonDetailsController extends GetxController {
     _localHlsServer?.close(force: true);
     _localHlsServer = null;
 
+    // Cancel the previous countdown and reset viewing state
+    _closeViewingDialogIfOpen();
+    _resetViewingState();
+
     // Reset state
     lessonId.value = newId;
     lesson.value = null;
@@ -129,13 +151,15 @@ class LessonDetailsController extends GetxController {
   Future<void> fetchLessonDetails() async {
     isLoading.value = true;
     isLocked.value = false;
+    viewingWindowError.value = '';
     try {
       final result = await _contentService.getLessonDetails(lessonId.value);
       if (isClosed) return;
       if (result != null) {
         lesson.value = result;
         await _checkDownloadStatus();
-        await _initializePlayer();
+        if (isClosed) return;
+        await _handleViewingFlow();
       }
     } on LessonLockedException catch (e) {
       isLocked.value = true;
@@ -157,6 +181,467 @@ class LessonDetailsController extends GetxController {
       isPaused.value = info['download_status'] == 5;
     }
   }
+
+  // ---------------------------------------------------------------------------
+  // Viewing-window flow
+  // ---------------------------------------------------------------------------
+
+  Future<void> _handleViewingFlow() async {
+    if (lesson.value == null) return;
+
+    // 3) A completed and usable local copy bypasses viewing restrictions.
+    final hasLocal = await _hasUsableLocalCopy();
+    if (isClosed) return;
+    if (hasLocal) {
+      await _initializePlayer();
+      return;
+    }
+
+    // 5) Otherwise follow the authoritative backend viewing state.
+    final state = lesson.value!.viewingWindowState;
+    viewingWindowState.value = state;
+
+    switch (state) {
+      case ViewingWindowState.disabled:
+        await _initializePlayer();
+        break;
+      case ViewingWindowState.notStarted:
+        _showInitialViewingDialog();
+        break;
+      case ViewingWindowState.active:
+        final remaining = lesson.value!.viewingWindowRemainingSeconds ?? 0;
+        if (remaining <= 0) {
+          _onViewingExpired();
+        } else {
+          _startCountdown(remaining);
+          if (_suppressNextRemainingDialog) {
+            // Do not re-prompt right after a successful initial activation.
+            _suppressNextRemainingDialog = false;
+            await _initializePlayer();
+          } else {
+            _showRemainingTimeDialog();
+          }
+        }
+        break;
+      case ViewingWindowState.expired:
+        _onViewingExpired();
+        break;
+      default:
+        _applyViewingError(
+          ViewingWindowState.unknown,
+          'تعذر التحقق من فترة المشاهدة: حالة غير معروفة من الخادم.',
+        );
+        break;
+    }
+  }
+
+  Future<bool> _hasUsableLocalCopy() async {
+    final info = await _downloadService.getDownloadInfo(lessonId.value);
+    if (info == null || info['download_status'] != 3) return false;
+    final rawPath = info['local_video_path'];
+    if (rawPath == null) return false;
+    final file = await _downloadService.resolveVideoFile(rawPath);
+    return file.exists();
+  }
+
+  /// Online playback is only allowed with an authorized, unexpired window.
+  bool _canStreamOnline() {
+    final current = lesson.value;
+    if (current == null) return false;
+    if (current.streamingLocked) return false;
+    switch (viewingWindowState.value) {
+      case ViewingWindowState.disabled:
+        return true;
+      case ViewingWindowState.active:
+        return remainingSeconds.value > 0;
+      default:
+        return false;
+    }
+  }
+
+  String _viewingErrorMessageFor(String state) {
+    if (state == ViewingWindowState.unknown) {
+      return 'تعذر التحقق من فترة المشاهدة: حالة غير معروفة من الخادم.';
+    }
+    return 'تعذر التحقق من فترة المشاهدة. يرجى إعادة المحاولة أو التواصل مع الدعم.';
+  }
+
+  void _applyViewingError(String state, String message) {
+    viewingWindowState.value = state;
+    viewingWindowError.value = message;
+    isVideoLoading.value = false;
+    hasVideoError.value = false;
+    _disposeRemotePlayer();
+  }
+
+  // ---------------------------------------------------------------------------
+  // Countdown (monotonic elapsed-time, anchored to server remaining seconds)
+  // ---------------------------------------------------------------------------
+
+  void _startCountdown(int seconds) {
+    _cancelCountdown();
+    _countdownSeedSeconds = seconds < 0 ? 0 : seconds;
+    remainingSeconds.value = _countdownSeedSeconds;
+    if (_countdownSeedSeconds <= 0) {
+      _onViewingExpired();
+      return;
+    }
+    _countdownStopwatch = Stopwatch()..start();
+    _countdownTimer = Timer.periodic(
+      const Duration(seconds: 1),
+      (_) => _tickCountdown(),
+    );
+  }
+
+  void _tickCountdown() {
+    final stopwatch = _countdownStopwatch;
+    if (stopwatch == null) return;
+    final remaining = _countdownSeedSeconds - stopwatch.elapsed.inSeconds;
+    if (remaining <= 0) {
+      remainingSeconds.value = 0;
+      _onViewingExpired();
+    } else {
+      remainingSeconds.value = remaining;
+    }
+  }
+
+  void _cancelCountdown() {
+    _countdownTimer?.cancel();
+    _countdownTimer = null;
+    _countdownStopwatch?.stop();
+    _countdownStopwatch = null;
+    _countdownSeedSeconds = 0;
+  }
+
+  void _onViewingExpired() {
+    if (isClosed) return;
+    _cancelCountdown();
+    remainingSeconds.value = 0;
+    viewingWindowState.value = ViewingWindowState.expired;
+    viewingWindowError.value = '';
+    isOfflinePlayback.value = false;
+    _disposeRemotePlayer();
+    _closeViewingDialogIfOpen();
+  }
+
+  void _disposeRemotePlayer() {
+    final controller = betterPlayerController;
+    betterPlayerController = null;
+    try {
+      if (controller != null && controller.isFullScreen) {
+        controller.exitFullScreen();
+      }
+    } catch (_) {}
+    try {
+      controller?.dispose();
+    } catch (_) {}
+    _localHlsServer?.close(force: true);
+    _localHlsServer = null;
+  }
+
+  void _resetViewingState() {
+    _cancelCountdown();
+    remainingSeconds.value = 0;
+    viewingWindowState.value = ViewingWindowState.unknown;
+    viewingWindowError.value = '';
+    isOfflinePlayback.value = false;
+    _viewingDialogOpen = false;
+    _suppressNextRemainingDialog = false;
+  }
+
+  void _closeViewingDialogIfOpen() {
+    if (!_viewingDialogOpen) return;
+    _viewingDialogOpen = false;
+    if (Get.isDialogOpen ?? false) {
+      Get.back();
+    }
+  }
+
+  String _formatHms(int totalSeconds) {
+    final value = totalSeconds < 0 ? 0 : totalSeconds;
+    final hours = value ~/ 3600;
+    final minutes = (value % 3600) ~/ 60;
+    final seconds = value % 60;
+    String two(int v) => v.toString().padLeft(2, '0');
+    return '${two(hours)}:${two(minutes)}:${two(seconds)}';
+  }
+
+  String? _formatArabicDuration(int? seconds) {
+    if (seconds == null || seconds <= 0) return null;
+    final hours = seconds ~/ 3600;
+    final minutes = (seconds % 3600) ~/ 60;
+
+    String minutesText(int m) => m == 1
+        ? 'دقيقة'
+        : (m == 2 ? 'دقيقتين' : (m <= 10 ? '$m دقائق' : '$m دقيقة'));
+
+    if (hours > 0) {
+      final hourText = hours == 1
+          ? 'ساعة'
+          : (hours == 2
+              ? 'ساعتين'
+              : (hours <= 10 ? '$hours ساعات' : '$hours ساعة'));
+      if (minutes > 0) {
+        return '$hourText و${minutesText(minutes)}';
+      }
+      return hourText;
+    }
+
+    if (minutes > 0) {
+      return minutesText(minutes);
+    }
+
+    return '$seconds ثانية';
+  }
+
+  // ---------------------------------------------------------------------------
+  // Dialogs
+  // ---------------------------------------------------------------------------
+
+  void _showInitialViewingDialog() {
+    if (_viewingDialogOpen || isClosed) return;
+    _viewingDialogOpen = true;
+    isVideoLoading.value = false;
+
+    final durationText = _formatArabicDuration(
+      lesson.value?.viewingWindowDurationSeconds,
+    );
+    final message = durationText == null
+        ? 'بمجرد المتابعة، ستبدأ فترة مشاهدة هذه المحاضرة أونلاين. بعد انتهاء المدة، يمكنك تحميل المحاضرة ومشاهدتها بدون إنترنت من خلال التطبيق.'
+        : 'بمجرد المتابعة، ستبدأ فترة مشاهدة هذه المحاضرة أونلاين لمدة $durationText. بعد انتهاء المدة، يمكنك تحميل المحاضرة ومشاهدتها بدون إنترنت من خلال التطبيق.';
+
+    Get.dialog(
+      AlertDialog(
+        backgroundColor: AppColors.surface,
+        title: Text(
+          'بدء فترة مشاهدة المحاضرة',
+          style: GoogleFonts.cairo(
+            color: AppColors.textPrimary,
+            fontWeight: FontWeight.bold,
+          ),
+        ),
+        content: Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Icon(Icons.timer_outlined, color: AppColors.primaryLight),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Text(
+                message,
+                style: GoogleFonts.cairo(color: AppColors.textSecondary),
+              ),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () {
+              _viewingDialogOpen = false;
+              Get.back(); // close dialog
+              Get.back(); // close lesson screen without starting the window
+            },
+            child: Text(
+              'إلغاء',
+              style: GoogleFonts.cairo(color: AppColors.textSecondary),
+            ),
+          ),
+          StatefulBuilder(
+            builder: (context, setState) {
+              return ElevatedButton(
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: AppColors.primary,
+                  foregroundColor: AppColors.textPrimary,
+                ),
+                onPressed: _isStartingViewingWindow
+                    ? null
+                    : () async {
+                        setState(() => _isStartingViewingWindow = true);
+                        await _confirmStartViewingWindow();
+                        if (context.mounted) {
+                          setState(() => _isStartingViewingWindow = false);
+                        }
+                      },
+                child: Text(
+                  'موافق، متابعة',
+                  style: GoogleFonts.cairo(fontWeight: FontWeight.bold),
+                ),
+              );
+            },
+          ),
+        ],
+      ),
+      barrierDismissible: false,
+    );
+  }
+
+  Future<void> _confirmStartViewingWindow() async {
+    final id = lessonId.value;
+
+    try {
+      await _contentService.startViewingWindow(id);
+    } on ViewingWindowException catch (e) {
+      debugPrint('Failed to start viewing window: ${e.message}');
+    } catch (e) {
+      debugPrint('Failed to start viewing window: $e');
+    }
+
+    if (isClosed || lessonId.value != id) return;
+
+    _viewingDialogOpen = false;
+    if (Get.isDialogOpen ?? false) {
+      Get.back(); // close the initial dialog
+    }
+
+    if (isClosed || lessonId.value != id) return;
+
+    // Fetch fresh lesson details to obtain fresh authorized streaming URLs.
+    // Suppress a second prompt right after activation.
+    _suppressNextRemainingDialog = true;
+    await fetchLessonDetails();
+  }
+
+  void _showRemainingTimeDialog() {
+    if (_viewingDialogOpen || isClosed) return;
+    if (remainingSeconds.value <= 0) {
+      _onViewingExpired();
+      return;
+    }
+    _viewingDialogOpen = true;
+    isVideoLoading.value = false;
+
+    Get.dialog(
+      AlertDialog(
+        backgroundColor: AppColors.surface,
+        title: Text(
+          'الوقت المتبقي للمشاهدة',
+          style: GoogleFonts.cairo(
+            color: AppColors.textPrimary,
+            fontWeight: FontWeight.bold,
+          ),
+        ),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                const Icon(
+                  Icons.timer_outlined,
+                  color: AppColors.primaryLight,
+                ),
+                const SizedBox(width: 12),
+                Obx(
+                  () => Text(
+                    'الوقت المتبقي: ${_formatHms(remainingSeconds.value)}',
+                    style: GoogleFonts.cairo(
+                      color: AppColors.primaryLight,
+                      fontWeight: FontWeight.bold,
+                      fontSize: 18,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 12),
+            Text(
+              'يمكنك متابعة المشاهدة الآن. لا يتم إعادة تعيين الوقت عند إغلاق التطبيق.',
+              style: GoogleFonts.cairo(color: AppColors.textSecondary),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () {
+              _viewingDialogOpen = false;
+              Get.back(); // close dialog
+              Get.back(); // close lesson screen
+            },
+            child: Text(
+              'إلغاء',
+              style: GoogleFonts.cairo(color: AppColors.textSecondary),
+            ),
+          ),
+          ElevatedButton(
+            style: ElevatedButton.styleFrom(
+              backgroundColor: AppColors.primary,
+              foregroundColor: AppColors.textPrimary,
+            ),
+            onPressed: () async {
+              _viewingDialogOpen = false;
+              if (remainingSeconds.value <= 0) {
+                Get.back();
+                _onViewingExpired();
+                return;
+              }
+              Get.back();
+              await _initializePlayer();
+            },
+            child: Text(
+              'متابعة المشاهدة',
+              style: GoogleFonts.cairo(fontWeight: FontWeight.bold),
+            ),
+          ),
+        ],
+      ),
+      barrierDismissible: false,
+    );
+  }
+
+  // ---------------------------------------------------------------------------
+  // Lifecycle
+  // ---------------------------------------------------------------------------
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      _revalidateViewingWindow();
+    }
+  }
+
+  Future<void> _revalidateViewingWindow() async {
+    if (isClosed) return;
+    if (isOfflinePlayback.value) return; // never interfere with offline playback
+    if (viewingWindowState.value != ViewingWindowState.active) return;
+
+    final id = lessonId.value;
+    try {
+      final info = await _contentService.getViewingWindowStatus(id);
+      if (isClosed || lessonId.value != id) return;
+      if (isOfflinePlayback.value) return;
+
+      switch (info.state) {
+        case ViewingWindowState.active:
+          final remaining = info.remainingSeconds ?? 0;
+          if (remaining <= 0) {
+            _onViewingExpired();
+          } else {
+            // Correct drift by re-seeding the monotonic countdown.
+            _startCountdown(remaining);
+          }
+          break;
+        case ViewingWindowState.expired:
+          _onViewingExpired();
+          break;
+        case ViewingWindowState.disabled:
+          viewingWindowState.value = ViewingWindowState.disabled;
+          _cancelCountdown();
+          remainingSeconds.value = 0;
+          if (betterPlayerController == null) {
+            await _initializePlayer();
+          }
+          break;
+        default:
+          // Do not destabilize an in-progress valid session on a transient error.
+          break;
+      }
+    } catch (e) {
+      debugPrint('Viewing window revalidation failed: $e');
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Player
+  // ---------------------------------------------------------------------------
 
   Future<void> _initializePlayer() async {
     if (lesson.value == null) return;
@@ -187,7 +672,23 @@ class LessonDetailsController extends GetxController {
         }
       }
 
+      isOfflinePlayback.value = isLocal;
+
       if (!isLocal) {
+        // Online playback is only permitted with an authorized, unexpired
+        // viewing window and an unlocked stream.
+        if (!_canStreamOnline()) {
+          if (viewingWindowState.value == ViewingWindowState.expired) {
+            _onViewingExpired();
+          } else {
+            _applyViewingError(
+              ViewingWindowState.unknown,
+              _viewingErrorMessageFor(viewingWindowState.value),
+            );
+          }
+          return;
+        }
+
         // The server may return an invalid HLS URL, so validate it before
         // handing it to ExoPlayer. Otherwise playback fails with a 404 and the
         // app appears to freeze.
@@ -266,6 +767,8 @@ class LessonDetailsController extends GetxController {
   }
 
   /// Returns the first reachable remote video URL, or null when none works.
+  ///
+  /// `download_url` is never used for online playback.
   Future<String?> _resolveRemoteVideoSource() async {
     final candidates = <String>[
       if (lesson.value!.directHlsUrl != null) lesson.value!.directHlsUrl!,
@@ -332,6 +835,7 @@ class LessonDetailsController extends GetxController {
 
   Future<void> retryVideo() async {
     if (isClosed) return;
+    final state = viewingWindowState.value;
     final controller = betterPlayerController;
     betterPlayerController = null;
     try {
@@ -339,6 +843,15 @@ class LessonDetailsController extends GetxController {
     } catch (_) {}
     await _localHlsServer?.close(force: true);
     _localHlsServer = null;
+
+    // Retry must fetch fresh lesson details (and fresh authorized URLs) for
+    // expired/unknown/error viewing states instead of reusing stale URLs.
+    if (state == ViewingWindowState.expired ||
+        state == ViewingWindowState.unknown ||
+        state == ViewingWindowState.error) {
+      await fetchLessonDetails();
+      return;
+    }
     await _initializePlayer();
   }
 
@@ -380,19 +893,9 @@ class LessonDetailsController extends GetxController {
     try {
       final result = await _contentService.completeLesson(lessonId.value);
       if (result['ok'] == true) {
-        // Update local lesson status
-        lesson.value = Lesson(
-          id: lesson.value!.id,
-          title: lesson.value!.title,
-          orderIndex: lesson.value!.orderIndex,
-          durationSeconds: lesson.value!.durationSeconds,
-          isFreePreview: lesson.value!.isFreePreview,
-          isCompleted: true,
-          videoUrl: lesson.value!.videoUrl,
-          directHlsUrl: lesson.value!.directHlsUrl,
-          pdfUrl: lesson.value!.pdfUrl,
-          externalExamUrl: lesson.value!.externalExamUrl,
-        );
+        // Update local lesson status without losing the new viewing-window
+        // and download fields.
+        lesson.value = lesson.value!.copyWith(isCompleted: true);
         LoggerService().success('تم تعليم الدرس كمكتمل', title: 'تم');
 
         // Notify SubjectDetailsController to refresh/update
@@ -413,7 +916,10 @@ class LessonDetailsController extends GetxController {
 
   @override
   void onClose() {
+    WidgetsBinding.instance.removeObserver(this);
     _downloadProgressSubscription?.cancel();
+    _cancelCountdown();
+    _viewingDialogOpen = false;
     final controller = betterPlayerController;
     betterPlayerController = null;
     try {

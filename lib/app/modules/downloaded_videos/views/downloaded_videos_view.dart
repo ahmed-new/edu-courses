@@ -83,7 +83,6 @@ class DownloadedVideosView extends GetView<DownloadedVideosController> {
                                   onPressed: () => controller.resumeDownload(
                                     download['lesson_id'],
                                     download['title'],
-                                    download['direct_hls_url'] ?? '',
                                   ),
                                   padding: EdgeInsets.zero,
                                   constraints: const BoxConstraints(),

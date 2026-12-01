@@ -96,7 +96,64 @@ class ProfileView extends GetView<ProfileController> {
                 ),
               ),
               const SizedBox(height: 16),
-              
+
+              // Telegram linking (student accounts only)
+              Obx(() {
+                final current = controller.profile.value;
+                if (current == null || current.role != 'student') {
+                  return const SizedBox.shrink();
+                }
+
+                if (current.telegramLinked) {
+                  return ListTile(
+                    leading: const Icon(
+                      Icons.check_circle,
+                      color: AppColors.success,
+                    ),
+                    title: Text(
+                      'حساب تلجرام مرتبط بنجاح',
+                      style: GoogleFonts.cairo(
+                        color: AppColors.success,
+                        fontWeight: FontWeight.bold,
+                      ),
+                    ),
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(12),
+                    ),
+                  );
+                }
+
+                final linking = controller.isLinkingTelegram.value;
+                return ListTile(
+                  onTap: linking ? null : controller.linkTelegram,
+                  leading: const Icon(
+                    Icons.send_rounded,
+                    color: AppColors.primaryLight,
+                  ),
+                  title: Text(
+                    'ربط حساب تلجرام',
+                    style: GoogleFonts.cairo(
+                      color: AppColors.primaryLight,
+                      fontWeight: FontWeight.bold,
+                    ),
+                  ),
+                  trailing: linking
+                      ? const SizedBox(
+                          width: 20,
+                          height: 20,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      : const Icon(
+                          Icons.arrow_forward_ios_rounded,
+                          size: 16,
+                          color: AppColors.textSecondary,
+                        ),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(12),
+                  ),
+                );
+              }),
+
               // Actions
               const Divider(height: 40, color: AppColors.border),
               _buildActionButton(
